@@ -50,8 +50,8 @@ class GridWorldEnv:
         self.walls[:, 0] = 1
         self.walls[:, -1] = 1
         # Simple internal pattern (customize later)
-        mid = self.grid_size // 2
-        self.walls[mid, 2:-2] = 1
+        # mid = self.grid_size // 2
+        # self.walls[mid, 2:-2] = 1
 
     def _random_empty_cell(self):
         while True:
