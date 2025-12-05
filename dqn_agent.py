@@ -1,41 +1,53 @@
 # dqn_agent.py
-import random
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.optim as optim
+import random
+import numpy as np
 from collections import deque
 
-class QNetwork(nn.Module):
-    def __init__(self, input_dim, output_dim, hidden_dim=128):
+class CNN_QNetwork(nn.Module):
+    def __init__(self, num_actions, extra_dim=3):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
+
+        self.conv = nn.Sequential(
+            nn.Conv2d(3, 16, kernel_size=3),   # -> (16, 3, 3)
             nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, output_dim),
+            nn.Conv2d(16, 32, kernel_size=3),  # -> (32, 1, 1)
+            nn.ReLU()
         )
 
-    def forward(self, x):
-        return self.net(x)
+        conv_out = 32 * 1 * 1  # local_radius=2 → 5×5 → final = 1×1
+
+        self.fc = nn.Sequential(
+            nn.Linear(conv_out + extra_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, num_actions)
+        )
+
+    def forward(self, grid, extra):
+        x = self.conv(grid)
+        x = x.view(x.size(0), -1)
+        x = torch.cat([x, extra], dim=1)
+        return self.fc(x)
+
 
 class ReplayBuffer:
     def __init__(self, capacity=10000):
         self.buffer = deque(maxlen=capacity)
 
-    def push(self, state, action, reward, next_state, done):
-        self.buffer.append((state, action, reward, next_state, done))
+    def push(self, grid, extra, action, reward, next_grid, next_extra, done):
+        self.buffer.append((grid, extra, action, reward, next_grid, next_extra, done))
 
     def sample(self, batch_size):
         batch = random.sample(self.buffer, batch_size)
-        states, actions, rewards, next_states, dones = zip(*batch)
+        grids, extras, actions, rewards, next_grids, next_extras, dones = zip(*batch)
+
         return (
-            np.stack(states),
+            np.stack(grids), np.stack(extras),
             np.array(actions),
             np.array(rewards, dtype=np.float32),
-            np.stack(next_states),
-            np.array(dones, dtype=np.float32),
+            np.stack(next_grids), np.stack(next_extras),
+            np.array(dones, dtype=np.float32)
         )
 
     def __len__(self):
