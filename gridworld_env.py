@@ -30,11 +30,13 @@ class GridWorldEnv:
     FOOD = 2
     DANGER = 3
 
-    def __init__(self, config: GridWorldConfig = GridWorldConfig()):
+    def __init__(self, config: GridWorldConfig = GridWorldConfig(), difficulty: int = 0):
         self.cfg = config
         self.grid_size = config.grid_size
         self.local_radius = config.local_radius
         self.local_size = 2 * self.local_radius + 1
+
+        self.difficulty = difficulty  # curriculum stage: 0,1,2,...
 
         self.screen = None
         self.clock = None
@@ -42,20 +44,75 @@ class GridWorldEnv:
         self.reset()
 
     # ---------------------------------------------------
-    # GRID INITIALIZATION
+    # GRID INITIALIZATION (depends on difficulty)
     # ---------------------------------------------------
     def _init_walls(self):
         self.walls = np.zeros((self.grid_size, self.grid_size), dtype=np.int32)
 
-        # Borders
+        # Always keep borders as walls
         self.walls[0, :] = 1
         self.walls[-1, :] = 1
         self.walls[:, 0] = 1
         self.walls[:, -1] = 1
 
-        # Internal barrier (customizable)
-        # mid = self.grid_size // 2
-        # self.walls[mid, 2:-2] = 1
+        d = getattr(self, "difficulty", 0)
+
+        # ---------------------------
+        # Difficulty 0: OPEN FIELD
+        # ---------------------------
+        if d == 0:
+            return
+
+        # ---------------------------
+        # Difficulty 1: SPARSE RANDOM BLOCKS
+        # ---------------------------
+        if d == 1:
+            num_blocks = 12
+            for _ in range(num_blocks):
+                x = np.random.randint(2, self.grid_size - 2)
+                y = np.random.randint(2, self.grid_size - 2)
+                # Never create 2×2 solid blocks
+                if not (
+                    self.walls[y, x] == 0 and
+                    self.walls[y-1, x] == 0 and
+                    self.walls[y, x-1] == 0 and
+                    self.walls[y-1, x-1] == 0
+                ):
+                    continue
+                self.walls[y, x] = 1
+            return
+
+        # ---------------------------
+        # Difficulty 2: GUARANTEED-PATH VERTICAL WALL
+        # ---------------------------
+        if d >= 2:
+            mid_col = self.grid_size // 2
+
+            # Make full vertical wall
+            for y in range(1, self.grid_size - 1):
+                self.walls[y, mid_col] = 1
+
+            # Create 2 guaranteed gaps
+            gap1 = np.random.randint(2, self.grid_size - 3)
+            gap2 = np.random.randint(2, self.grid_size - 3)
+
+            self.walls[gap1, mid_col] = 0
+            self.walls[gap2, mid_col] = 0
+
+        # ---------------------------
+        # Difficulty 3: ADD HORIZONTAL WALL WITH GAPS
+        # ---------------------------
+        if d >= 3:
+            mid_row = self.grid_size // 2
+
+            for x in range(1, self.grid_size - 1):
+                self.walls[mid_row, x] = 1
+
+            gap1 = np.random.randint(2, self.grid_size - 3)
+            gap2 = np.random.randint(2, self.grid_size - 3)
+
+            self.walls[mid_row, gap1] = 0
+            self.walls[mid_row, gap2] = 0
 
     def _random_empty_cell(self):
         while True:
@@ -306,7 +363,7 @@ class GridWorldEnv:
 
         # Text
         text = self.font.render(
-            f"Food: {self.ate_food}/{self.total_food}  Danger: {self.ate_danger}/{self.total_danger}",
+            f"Food: {self.ate_food}/{self.total_food}  Danger: {self.ate_danger}/{self.total_danger}  Diff:{self.difficulty}",
             True, (255,255,255)
         )
         self.screen.blit(text, (10, bar_y))

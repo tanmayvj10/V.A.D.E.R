@@ -1,4 +1,4 @@
-# train_dqn.py (CNN version with full logging)
+# train_dqn.py (CNN + curriculum + stage-aware epsilon + new success metric)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -9,23 +9,78 @@ import csv
 from gridworld_env import GridWorldEnv
 from dqn_agent import CNN_QNetwork, ReplayBuffer
 
+def compute_success(food_ratio, difficulty):
+        # Difficulty-dependent thresholds
+        thresholds = [0.75, 0.60, 0.50, 0.40]
+
+        # If difficulty exceeds threshold table, clamp it
+        diff = min(difficulty, len(thresholds) - 1)
+
+        return 1 if food_ratio >= thresholds[diff] else 0
+
+
+class CurriculumManager:
+    def __init__(self, max_stage=3, window=50,
+                 up_thresh=0.45,
+                 down_thresh=0.20):
+        self.stage = 0
+        self.max_stage = max_stage
+        self.window = window
+        self.history = []
+        self.UP = up_thresh
+        self.DOWN = down_thresh
+    
+    def get_stage(self):
+        return self.stage
+
+    def update(self, completed):
+        """
+        completed: 1 if this episode is considered a curriculum 'success',
+                   0 otherwise (e.g. food_ratio < threshold)
+        """
+        self.history.append(completed)
+        if len(self.history) > self.window:
+            self.history.pop(0)
+
+        if len(self.history) < self.window:
+            return
+
+        RC = sum(self.history) / self.window
+
+        # -------- Downshift first (stabilizes performance) --------
+        if self.stage > 0 and RC <= self.DOWN:
+            print(f"▼ Difficulty DOWN: {self.stage} → {self.stage-1}  RC={RC:.2f}")
+            self.stage -= 1
+            self.history.clear()
+            return
+
+        # -------- Upgrade second --------
+        if self.stage < self.max_stage and RC >= self.UP:
+            print(f"▲ Difficulty UP: {self.stage} → {self.stage+1}  RC={RC:.2f}")
+            self.stage += 1
+            self.history.clear()
+
 
 def train_dqn(
-    num_episodes=300,
+    num_episodes=2000,
     batch_size=64,
     gamma=0.99,
     lr=1e-3,
     buffer_capacity=50000,
     min_buffer_size=2000,
     target_update_freq=500,
-    render_every=50,
+    render_every=200,
 ):
-
-    env = GridWorldEnv()
-    grid, extra = env.reset()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     n_actions = 4
+
+    # ---------------------------
+    # Curriculum + Environment
+    # ---------------------------
+    curriculum = CurriculumManager(max_stage=3)
+    env = GridWorldEnv(difficulty=0)
+    grid, extra = env.reset()
 
     policy_net = CNN_QNetwork(num_actions=n_actions).to(device)
     target_net = CNN_QNetwork(num_actions=n_actions).to(device)
@@ -35,12 +90,18 @@ def train_dqn(
     optimizer = optim.Adam(policy_net.parameters(), lr=lr)
     replay = ReplayBuffer(buffer_capacity)
 
-    epsilon_start = 1.0
-    epsilon_end = 0.05
-    epsilon_decay = num_episodes * 0.3
-
     episode_rewards = []
     global_step = 0
+
+    # ---------------------------
+    # Stage-aware epsilon config
+    # ---------------------------
+    EPS_MIN = 0.05
+    STAGE_EPS_START = [1.0, 0.8, 0.7, 0.6]   # for difficulties 0,1,2,3
+    STAGE_EPS_DECAY = [200, 250, 300, 350]   # local decay length per stage
+
+    stage_step = 0
+    prev_difficulty = 0
 
     # ----------------------------
     # CSV LOGGING
@@ -52,18 +113,30 @@ def train_dqn(
         "episode", "reward", "steps",
         "ate_food", "total_food", "food_ratio",
         "ate_danger", "total_danger", "danger_ratio",
-        "epsilon", "all_food_collected"
+        "epsilon", "all_food_collected", "difficulty"
     ])
 
     # ----------------------------
     # TRAINING LOOP
     # ----------------------------
     for episode in range(num_episodes):
+        # Set difficulty from curriculum
+        difficulty = curriculum.get_stage()
+        env.difficulty = difficulty
+
+        # Reset per-stage episode counter when difficulty changes
+        if difficulty != prev_difficulty:
+            stage_step = 0
+            prev_difficulty = difficulty
+
+        # Stage-aware epsilon schedule
+        eps_start = STAGE_EPS_START[difficulty]
+        eps_decay = STAGE_EPS_DECAY[difficulty]
+        epsilon = EPS_MIN + (eps_start - EPS_MIN) * np.exp(-stage_step / eps_decay)
+
         grid, extra = env.reset()
         done = False
         ep_reward = 0.0
-
-        epsilon = epsilon_end + (epsilon_start - epsilon_end) * np.exp(-episode / epsilon_decay)
 
         while not done:
             global_step += 1
@@ -147,6 +220,10 @@ def train_dqn(
         )
         all_food_collected = int(info["ate_food"] == info["total_food"] and info["total_food"] > 0)
 
+        # New curriculum success: episode counts as success if it collected >= 60% of food
+        success = compute_success(food_ratio, difficulty)
+        curriculum.update(success)
+
         log_writer.writerow([
             episode + 1,
             ep_reward,
@@ -154,17 +231,23 @@ def train_dqn(
             info["ate_food"], info["total_food"], food_ratio,
             info["ate_danger"], info["total_danger"], danger_ratio,
             epsilon,
-            all_food_collected
+            all_food_collected,
+            difficulty
         ])
 
         print(
             f"Episode {episode+1}/{num_episodes} | "
             f"Reward: {ep_reward:.2f} | "
-            f"Epsilon: {epsilon:.3f} | "
+            f"Eps: {epsilon:.3f} | "
             f"Food: {info['ate_food']}/{info['total_food']} | "
             f"Danger: {info['ate_danger']}/{info['total_danger']} | "
-            f"All food collected: {all_food_collected}"
+            f"All food: {all_food_collected} | "
+            f"Success(for curriculum): {success} | "
+            f"Difficulty: {difficulty}"
         )
+
+        # one more episode completed in this difficulty
+        stage_step += 1
 
     log_file.close()
     env.close()
@@ -186,4 +269,4 @@ def train_dqn(
 
 
 if __name__ == "__main__":
-    train_dqn(num_episodes=300)
+    train_dqn(num_episodes=1000)
