@@ -1,4 +1,4 @@
-# train_dqn.py (CNN + curriculum + stage-aware epsilon + new success metric)
+# train_dqn.py (CNN + curriculum + stage-aware epsilon + success per difficulty)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -9,18 +9,22 @@ import csv
 from gridworld_env import GridWorldEnv
 from dqn_agent import CNN_QNetwork, ReplayBuffer
 
+
+# Success thresholds per difficulty (0..5) based on food_ratio
+SUCCESS_THRESHOLDS = [0.95, 0.85, 0.75, 0.70, 0.65, 0.60]
+
+
 def compute_success(food_ratio, difficulty):
-        # Difficulty-dependent thresholds
-        thresholds = [0.75, 0.60, 0.50, 0.40]
-
-        # If difficulty exceeds threshold table, clamp it
-        diff = min(difficulty, len(thresholds) - 1)
-
-        return 1 if food_ratio >= thresholds[diff] else 0
+    """
+    Episode considered successful for curriculum if food_ratio
+    exceeds difficulty-dependent threshold.
+    """
+    diff = max(0, min(int(difficulty), len(SUCCESS_THRESHOLDS) - 1))
+    return 1 if food_ratio >= SUCCESS_THRESHOLDS[diff] else 0
 
 
 class CurriculumManager:
-    def __init__(self, max_stage=3, window=50,
+    def __init__(self, max_stage=5, window=50,
                  up_thresh=0.45,
                  down_thresh=0.20):
         self.stage = 0
@@ -29,16 +33,16 @@ class CurriculumManager:
         self.history = []
         self.UP = up_thresh
         self.DOWN = down_thresh
-    
+
     def get_stage(self):
         return self.stage
 
-    def update(self, completed):
+    def update(self, success_flag):
         """
-        completed: 1 if this episode is considered a curriculum 'success',
-                   0 otherwise (e.g. food_ratio < threshold)
+        success_flag: 1 if episode is 'successful' (by compute_success),
+                      0 otherwise.
         """
-        self.history.append(completed)
+        self.history.append(success_flag)
         if len(self.history) > self.window:
             self.history.pop(0)
 
@@ -49,20 +53,20 @@ class CurriculumManager:
 
         # -------- Downshift first (stabilizes performance) --------
         if self.stage > 0 and RC <= self.DOWN:
-            print(f"▼ Difficulty DOWN: {self.stage} → {self.stage-1}  RC={RC:.2f}")
+            print(f"▼ Difficulty DOWN: {self.stage} → {self.stage - 1}  RC={RC:.2f}")
             self.stage -= 1
             self.history.clear()
             return
 
         # -------- Upgrade second --------
         if self.stage < self.max_stage and RC >= self.UP:
-            print(f"▲ Difficulty UP: {self.stage} → {self.stage+1}  RC={RC:.2f}")
+            print(f"▲ Difficulty UP: {self.stage} → {self.stage + 1}  RC={RC:.2f}")
             self.stage += 1
             self.history.clear()
 
 
 def train_dqn(
-    num_episodes=2000,
+    num_episodes=1000,
     batch_size=64,
     gamma=0.99,
     lr=1e-3,
@@ -78,7 +82,7 @@ def train_dqn(
     # ---------------------------
     # Curriculum + Environment
     # ---------------------------
-    curriculum = CurriculumManager(max_stage=3)
+    curriculum = CurriculumManager(max_stage=5)
     env = GridWorldEnv(difficulty=0)
     grid, extra = env.reset()
 
@@ -94,11 +98,11 @@ def train_dqn(
     global_step = 0
 
     # ---------------------------
-    # Stage-aware epsilon config
+    # Stage-aware epsilon config (for 6 stages 0..5)
     # ---------------------------
     EPS_MIN = 0.05
-    STAGE_EPS_START = [1.0, 0.8, 0.7, 0.6]   # for difficulties 0,1,2,3
-    STAGE_EPS_DECAY = [200, 250, 300, 350]   # local decay length per stage
+    STAGE_EPS_START = [1.0, 0.9, 0.85, 0.8, 0.75, 0.7]
+    STAGE_EPS_DECAY = [250, 250, 300, 350, 400, 450]
 
     stage_step = 0
     prev_difficulty = 0
@@ -130,8 +134,9 @@ def train_dqn(
             prev_difficulty = difficulty
 
         # Stage-aware epsilon schedule
-        eps_start = STAGE_EPS_START[difficulty]
-        eps_decay = STAGE_EPS_DECAY[difficulty]
+        diff_idx = max(0, min(int(difficulty), len(STAGE_EPS_START) - 1))
+        eps_start = STAGE_EPS_START[diff_idx]
+        eps_decay = STAGE_EPS_DECAY[diff_idx]
         epsilon = EPS_MIN + (eps_start - EPS_MIN) * np.exp(-stage_step / eps_decay)
 
         grid, extra = env.reset()
@@ -220,7 +225,7 @@ def train_dqn(
         )
         all_food_collected = int(info["ate_food"] == info["total_food"] and info["total_food"] > 0)
 
-        # New curriculum success: episode counts as success if it collected >= 60% of food
+        # Curriculum success
         success = compute_success(food_ratio, difficulty)
         curriculum.update(success)
 
@@ -269,4 +274,4 @@ def train_dqn(
 
 
 if __name__ == "__main__":
-    train_dqn(num_episodes=1000)
+    train_dqn(num_episodes=500)

@@ -5,18 +5,19 @@ import random
 import numpy as np
 from collections import deque
 
+
 class CNN_QNetwork(nn.Module):
     def __init__(self, num_actions, extra_dim=3):
         super().__init__()
 
         self.conv = nn.Sequential(
-            nn.Conv2d(3, 16, kernel_size=3),   # -> (16, 3, 3)
+            nn.Conv2d(3, 16, kernel_size=3),   # input: (3, 5, 5) -> (16, 3, 3)
             nn.ReLU(),
-            nn.Conv2d(16, 32, kernel_size=3),  # -> (32, 1, 1)
+            nn.Conv2d(16, 32, kernel_size=3),  # (16, 3, 3) -> (32, 1, 1)
             nn.ReLU()
         )
 
-        conv_out = 32 * 1 * 1  # local_radius=2 → 5×5 → final = 1×1
+        conv_out = 32 * 1 * 1  # final conv feature size
 
         self.fc = nn.Sequential(
             nn.Linear(conv_out + extra_dim, 128),
@@ -25,6 +26,10 @@ class CNN_QNetwork(nn.Module):
         )
 
     def forward(self, grid, extra):
+        """
+        grid:  (B, 3, 5, 5)
+        extra: (B, 3)  [health_norm, x_norm, y_norm]
+        """
         x = self.conv(grid)
         x = x.view(x.size(0), -1)
         x = torch.cat([x, extra], dim=1)

@@ -3,10 +3,30 @@ import numpy as np
 import pygame
 import sys
 from dataclasses import dataclass
+from collections import deque
+
+# ---------------------------------------
+# GLOBAL PER-LEVEL PARAMETERS (0..5)
+# ---------------------------------------
+
+# Grid sizes per difficulty
+GRID_SIZES = [10, 10, 12, 15, 15, 18]
+
+# Food & danger counts per difficulty
+FOOD_COUNTS   = [8, 5, 6, 7, 7, 4]
+DANGER_COUNTS = [8, 8, 6, 7, 7, 7]
+
+# Rewards per difficulty (indexed by difficulty level)
+FOOD_REWARD      = [5.0, 7.0, 5.0, 4.0, 4.0, 5.0]
+DANGER_REWARD    = [-2.0, -2.0, -3.0, -3.5, -4.0, -5.0]
+STEP_REWARD      = [-0.005] * 6
+DEATH_REWARD     = [-10.0] * 6
+ALL_FOOD_REWARD  = [15.0] * 6
+
 
 @dataclass
 class GridWorldConfig:
-    grid_size: int = 10
+    grid_size: int = 10      # initial, will be overridden by curriculum per level
     num_food: int = 8
     num_danger: int = 6
     max_health: int = 100
@@ -18,8 +38,8 @@ class GridWorldConfig:
     reward_step: float = -0.005
     reward_death: float = -10.0
     reward_all_food: float = 15.0
-    max_steps: int = 200
-    local_radius: int = 2  # 5x5 view
+    max_steps: int = 200     # not used for termination now
+    local_radius: int = 2    # 5x5 view
     cell_size: int = 40
     render_fps: int = 10
 
@@ -36,7 +56,7 @@ class GridWorldEnv:
         self.local_radius = config.local_radius
         self.local_size = 2 * self.local_radius + 1
 
-        self.difficulty = difficulty  # curriculum stage: 0,1,2,...
+        self.difficulty = difficulty  # curriculum stage: 0..5
 
         self.screen = None
         self.clock = None
@@ -44,75 +64,149 @@ class GridWorldEnv:
         self.reset()
 
     # ---------------------------------------------------
+    # Curriculum level parameters (grid, counts, rewards)
+    # ---------------------------------------------------
+    def _apply_level_params(self):
+        # clamp difficulty to [0, 5]
+        d = int(getattr(self, "difficulty", 0))
+        d = max(0, min(d, 5))
+        self.difficulty = d
+
+        # grid size
+        new_grid_size = GRID_SIZES[d]
+        if new_grid_size != self.grid_size:
+            self.grid_size = new_grid_size
+            # force pygame window to recreate with new size
+            if self.screen is not None:
+                self.close()
+
+        # counts
+        self.cfg.num_food = FOOD_COUNTS[d]
+        self.cfg.num_danger = DANGER_COUNTS[d]
+
+        # rewards
+        self.cfg.reward_food = FOOD_REWARD[d]
+        self.cfg.reward_danger = DANGER_REWARD[d]
+        self.cfg.reward_step = STEP_REWARD[d]
+        self.cfg.reward_death = DEATH_REWARD[d]
+        self.cfg.reward_all_food = ALL_FOOD_REWARD[d]
+
+    # ---------------------------------------------------
     # GRID INITIALIZATION (depends on difficulty)
     # ---------------------------------------------------
     def _init_walls(self):
-        self.walls = np.zeros((self.grid_size, self.grid_size), dtype=np.int32)
+        """
+        Build walls according to difficulty, ensuring connectivity for walkable cells.
+        L0, L1: no internal walls (open field).
+        L2: scattered single blocks.
+        L3–L5: longer segments.
+        """
+        d = self.difficulty
+        N = self.grid_size
 
-        # Always keep borders as walls
+        # Difficulties 0 and 1: open field (only borders)
+        if d <= 1:
+            self.walls = np.zeros((N, N), dtype=np.int32)
+            self.walls[0, :] = 1
+            self.walls[-1, :] = 1
+            self.walls[:, 0] = 1
+            self.walls[:, -1] = 1
+            return
+
+        # L2–L5: we may create patterns, then enforce connectivity
+        max_attempts = 20
+        for _ in range(max_attempts):
+            self.walls = np.zeros((N, N), dtype=np.int32)
+            # Borders
+            self.walls[0, :] = 1
+            self.walls[-1, :] = 1
+            self.walls[:, 0] = 1
+            self.walls[:, -1] = 1
+
+            if d == 2:
+                self._add_scattered_blocks(num_blocks=10)
+            elif d == 3:
+                self._add_wall_segments(num_segments=3)
+            elif d == 4:
+                self._add_wall_segments(num_segments=4)
+            else:  # d == 5
+                self._add_wall_segments(num_segments=6)
+
+            if self._is_fully_connected():
+                return
+
+        # Fallback: just borders
+        self.walls = np.zeros((N, N), dtype=np.int32)
         self.walls[0, :] = 1
         self.walls[-1, :] = 1
         self.walls[:, 0] = 1
         self.walls[:, -1] = 1
 
-        d = getattr(self, "difficulty", 0)
-
-        # ---------------------------
-        # Difficulty 0: OPEN FIELD
-        # ---------------------------
-        if d == 0:
-            return
-
-        # ---------------------------
-        # Difficulty 1: SPARSE RANDOM BLOCKS
-        # ---------------------------
-        if d == 1:
-            num_blocks = 12
-            for _ in range(num_blocks):
-                x = np.random.randint(2, self.grid_size - 2)
-                y = np.random.randint(2, self.grid_size - 2)
-                # Never create 2×2 solid blocks
-                if not (
-                    self.walls[y, x] == 0 and
-                    self.walls[y-1, x] == 0 and
-                    self.walls[y, x-1] == 0 and
-                    self.walls[y-1, x-1] == 0
-                ):
-                    continue
+    def _add_scattered_blocks(self, num_blocks: int):
+        N = self.grid_size
+        for _ in range(num_blocks):
+            x = np.random.randint(1, N - 1)
+            y = np.random.randint(1, N - 1)
+            if self.walls[y, x] == 0:
                 self.walls[y, x] = 1
-            return
 
-        # ---------------------------
-        # Difficulty 2: GUARANTEED-PATH VERTICAL WALL
-        # ---------------------------
-        if d >= 2:
-            mid_col = self.grid_size // 2
+    def _add_wall_segments(self, num_segments: int):
+        """
+        Add horizontal or vertical line segments of walls.
+        Connectivity will be checked afterward.
+        """
+        N = self.grid_size
+        for _ in range(num_segments):
+            horizontal = (np.random.rand() < 0.5)
+            if horizontal:
+                y = np.random.randint(1, N - 1)
+                max_len = min(7, N - 2)
+                length = np.random.randint(3, max_len + 1)
+                x_start = np.random.randint(1, N - length)
+                for x in range(x_start, x_start + length):
+                    if self.walls[y, x] == 0:
+                        self.walls[y, x] = 1
+            else:
+                x = np.random.randint(1, N - 1)
+                max_len = min(7, N - 2)
+                length = np.random.randint(3, max_len + 1)
+                y_start = np.random.randint(1, N - length)
+                for y in range(y_start, y_start + length):
+                    if self.walls[y, x] == 0:
+                        self.walls[y, x] = 1
 
-            # Make full vertical wall
-            for y in range(1, self.grid_size - 1):
-                self.walls[y, mid_col] = 1
+    def _is_fully_connected(self) -> bool:
+        """
+        BFS flood-fill to ensure all free cells are in a single connected component.
+        """
+        N = self.grid_size
+        # find a free cell
+        start = None
+        for y in range(N):
+            for x in range(N):
+                if self.walls[y, x] == 0:
+                    start = (x, y)
+                    break
+            if start:
+                break
 
-            # Create 2 guaranteed gaps
-            gap1 = np.random.randint(2, self.grid_size - 3)
-            gap2 = np.random.randint(2, self.grid_size - 3)
+        if not start:
+            return False
 
-            self.walls[gap1, mid_col] = 0
-            self.walls[gap2, mid_col] = 0
+        q = deque([start])
+        visited = set([start])
 
-        # ---------------------------
-        # Difficulty 3: ADD HORIZONTAL WALL WITH GAPS
-        # ---------------------------
-        if d >= 3:
-            mid_row = self.grid_size // 2
+        while q:
+            cx, cy = q.popleft()
+            for dx, dy in [(0, 1), (0, -1), (1, 0), (-1, 0)]:
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < N and 0 <= ny < N:
+                    if self.walls[ny, nx] == 0 and (nx, ny) not in visited:
+                        visited.add((nx, ny))
+                        q.append((nx, ny))
 
-            for x in range(1, self.grid_size - 1):
-                self.walls[mid_row, x] = 1
-
-            gap1 = np.random.randint(2, self.grid_size - 3)
-            gap2 = np.random.randint(2, self.grid_size - 3)
-
-            self.walls[mid_row, gap1] = 0
-            self.walls[mid_row, gap2] = 0
+        total_free = int(np.sum(self.walls == 0))
+        return len(visited) == total_free
 
     def _random_empty_cell(self):
         while True:
@@ -120,9 +214,9 @@ class GridWorldEnv:
             y = np.random.randint(1, self.grid_size - 1)
             if (
                 self.walls[y, x] == 0 and
-                (x, y) != (self.agent_x, self.agent_y) and
                 self.food[y, x] == 0 and
-                self.danger[y, x] == 0
+                self.danger[y, x] == 0 and
+                (x, y) != (self.agent_x, self.agent_y)
             ):
                 return x, y
 
@@ -130,8 +224,13 @@ class GridWorldEnv:
     # RESET
     # ---------------------------------------------------
     def reset(self):
+        # Apply curriculum-level grid size, counts, rewards
+        self._apply_level_params()
+
+        # Create walls per difficulty
         self._init_walls()
 
+        # Allocate maps
         self.food = np.zeros((self.grid_size, self.grid_size), dtype=np.int32)
         self.danger = np.zeros((self.grid_size, self.grid_size), dtype=np.int32)
         self.visited = np.zeros((self.grid_size, self.grid_size), dtype=np.int32)
@@ -142,30 +241,106 @@ class GridWorldEnv:
         self.prev_action = None
         self.recent_positions = []
 
-        # Place agent
+        # Place agent and items
+        if self.difficulty in (4, 5):
+            self._place_agent_and_items_level_4_5()
+        else:
+            self._place_agent_and_items_standard()
+
+        self.total_food = int(np.sum(self.food))
+        self.total_danger = int(np.sum(self.danger))
+
+        self.health = self.cfg.max_health
+        self.steps = 0
+
+        return self._get_observation()
+
+    def _place_agent_and_items_standard(self):
+        # Agent anywhere not in a wall
         while True:
             self.agent_x = np.random.randint(1, self.grid_size - 1)
             self.agent_y = np.random.randint(1, self.grid_size - 1)
             if self.walls[self.agent_y, self.agent_x] == 0:
                 break
 
-        # Place food
+        # Food
         for _ in range(self.cfg.num_food):
             x, y = self._random_empty_cell()
             self.food[y, x] = 1
 
-        # Place danger
+        # Danger
         for _ in range(self.cfg.num_danger):
             x, y = self._random_empty_cell()
             self.danger[y, x] = 1
 
-        self.total_food = np.sum(self.food)
-        self.total_danger = np.sum(self.danger)
+    def _place_agent_and_items_level_4_5(self):
+        """
+        L4 & L5:
+          - Spawn agent near a danger (distance <= 2).
+          - Food placed farther away (distance >= ~6).
+        """
+        N = self.grid_size
 
-        self.health = self.cfg.max_health
-        self.steps = 0
+        # 1) Place agent at random free cell
+        while True:
+            self.agent_x = np.random.randint(1, N - 1)
+            self.agent_y = np.random.randint(1, N - 1)
+            if self.walls[self.agent_y, self.agent_x] == 0:
+                break
 
-        return self._get_observation()
+        # 2) Place some dangers near the agent
+        #    Then remaining dangers anywhere else.
+        near_cells = []
+        for y in range(1, N - 1):
+            for x in range(1, N - 1):
+                if self.walls[y, x] == 0:
+                    manhattan = abs(x - self.agent_x) + abs(y - self.agent_y)
+                    if 1 <= manhattan <= 2:  # "close to danger"
+                        near_cells.append((x, y))
+
+        np.random.shuffle(near_cells)
+        num_d = self.cfg.num_danger
+        num_near = min(max(2, num_d // 3), len(near_cells))  # at least 2 near if possible
+
+        self.danger[:, :] = 0
+        count = 0
+
+        # place near-agent dangers
+        for i in range(num_near):
+            x, y = near_cells[i]
+            self.danger[y, x] = 1
+            count += 1
+
+        # place remaining dangers anywhere
+        while count < num_d:
+            x = np.random.randint(1, N - 1)
+            y = np.random.randint(1, N - 1)
+            if self.walls[y, x] == 0 and self.danger[y, x] == 0 and (x, y) != (self.agent_x, self.agent_y):
+                self.danger[y, x] = 1
+                count += 1
+
+        # 3) Place food far from agent
+        self.food[:, :] = 0
+        num_f = self.cfg.num_food
+        placed_f = 0
+        min_food_dist = 6 if N >= 15 else 5
+
+        max_tries = 300
+        while placed_f < num_f and max_tries > 0:
+            max_tries -= 1
+            x = np.random.randint(1, N - 1)
+            y = np.random.randint(1, N - 1)
+            if self.walls[y, x] == 0 and self.danger[y, x] == 0 and self.food[y, x] == 0:
+                manhattan = abs(x - self.agent_x) + abs(y - self.agent_y)
+                if manhattan >= min_food_dist:
+                    self.food[y, x] = 1
+                    placed_f += 1
+
+        # Fallback: if we couldn't place enough far-away food, fill remaining anywhere
+        while placed_f < num_f:
+            x, y = self._random_empty_cell()
+            self.food[y, x] = 1
+            placed_f += 1
 
     # ---------------------------------------------------
     # CNN LOCAL OBSERVATION (3 CHANNELS)
@@ -215,7 +390,7 @@ class GridWorldEnv:
         done = False
 
         # Movement
-        moves = [(0,-1), (0,1), (-1,0), (1,0)]
+        moves = [(0, -1), (0, 1), (-1, 0), (1, 0)]
         dx, dy = moves[action]
         nx, ny = self.agent_x + dx, self.agent_y + dy
 
@@ -227,7 +402,7 @@ class GridWorldEnv:
             self.agent_x, self.agent_y = nx, ny
 
         # ------------ BACKTRACK + LOOP PENALTIES ----------
-        reverse_pairs = {(0,1), (1,0), (2,3), (3,2)}
+        reverse_pairs = {(0, 1), (1, 0), (2, 3), (3, 2)}
         if self.prev_action is not None:
             if (self.prev_action, action) in reverse_pairs:
                 reward -= 0.04
@@ -251,18 +426,21 @@ class GridWorldEnv:
         # ------------ HEALTH + FOOD + DANGER -------------
         self.health -= self.cfg.health_decay
 
+        # Food
         if self.food[self.agent_y, self.agent_x] == 1:
             self.food[self.agent_y, self.agent_x] = 0
             self.ate_food += 1
             self.health = min(self.cfg.max_health, self.health + self.cfg.food_heal)
             reward += self.cfg.reward_food
 
+        # Danger
         if self.danger[self.agent_y, self.agent_x] == 1:
             self.danger[self.agent_y, self.agent_x] = 0
             self.ate_danger += 1
             self.health -= self.cfg.danger_damage
             reward += self.cfg.reward_danger
 
+        # Episode termination
         if self.health <= 0:
             reward += self.cfg.reward_death
             done = True
@@ -271,8 +449,7 @@ class GridWorldEnv:
             reward += self.cfg.reward_all_food
             done = True
 
-        if self.steps >= self.cfg.max_steps:
-            done = True
+        # Note: no max_steps termination; health decay handles it.
 
         obs = self._get_observation()
 
@@ -286,7 +463,7 @@ class GridWorldEnv:
         return obs, reward, done, info
 
     # ---------------------------------------------------
-    # RENDERING (UNCHANGED)
+    # RENDERING
     # ---------------------------------------------------
     def render(self):
         if self.screen is None:
@@ -303,13 +480,13 @@ class GridWorldEnv:
                 pygame.quit()
                 sys.exit()
 
-        self.screen.fill((0,0,0))
+        self.screen.fill((0, 0, 0))
 
-        COLOR_EMPTY = (50,50,50)
-        COLOR_WALL = (120,120,120)
-        COLOR_FOOD = (0,200,0)
-        COLOR_DANGER = (200,0,0)
-        COLOR_AGENT = (0,0,200)
+        COLOR_EMPTY = (50, 50, 50)
+        COLOR_WALL = (120, 120, 120)
+        COLOR_FOOD = (0, 200, 0)
+        COLOR_DANGER = (200, 0, 0)
+        COLOR_AGENT = (0, 0, 200)
 
         for y in range(self.grid_size):
             for x in range(self.grid_size):
@@ -320,17 +497,17 @@ class GridWorldEnv:
                     self.cfg.cell_size
                 )
 
-                if self.walls[y,x] == 1:
+                if self.walls[y, x] == 1:
                     color = COLOR_WALL
-                elif self.food[y,x] == 1:
+                elif self.food[y, x] == 1:
                     color = COLOR_FOOD
-                elif self.danger[y,x] == 1:
+                elif self.danger[y, x] == 1:
                     color = COLOR_DANGER
                 else:
                     color = COLOR_EMPTY
 
                 pygame.draw.rect(self.screen, color, rect)
-                pygame.draw.rect(self.screen, (30,30,30), rect, 1)
+                pygame.draw.rect(self.screen, (30, 30, 30), rect, 1)
 
         # ---- highlight view ----
         R = self.local_radius
@@ -340,31 +517,33 @@ class GridWorldEnv:
                 vy = self.agent_y + dy
                 if 0 <= vx < self.grid_size and 0 <= vy < self.grid_size:
                     overlay = pygame.Surface((self.cfg.cell_size, self.cfg.cell_size), pygame.SRCALPHA)
-                    overlay.fill((255,255,0,40))
-                    self.screen.blit(overlay, (vx*self.cfg.cell_size, vy*self.cfg.cell_size))
+                    overlay.fill((255, 255, 0, 40))
+                    self.screen.blit(overlay, (vx * self.cfg.cell_size, vy * self.cfg.cell_size))
 
         # Agent
-        ax = self.agent_x * self.cfg.cell_size + self.cfg.cell_size//2
-        ay = self.agent_y * self.cfg.cell_size + self.cfg.cell_size//2
-        pygame.draw.circle(self.screen, COLOR_AGENT, (ax,ay), self.cfg.cell_size//3)
+        ax = self.agent_x * self.cfg.cell_size + self.cfg.cell_size // 2
+        ay = self.agent_y * self.cfg.cell_size + self.cfg.cell_size // 2
+        pygame.draw.circle(self.screen, COLOR_AGENT, (ax, ay), self.cfg.cell_size // 3)
 
         # Health bar
         bar_x = 10
-        bar_y = self.grid_size*self.cfg.cell_size + 10
-        bar_width = self.grid_size*self.cfg.cell_size - 20
+        bar_y = self.grid_size * self.cfg.cell_size + 10
+        bar_width = self.grid_size * self.cfg.cell_size - 20
         bar_height = 20
 
-        pygame.draw.rect(self.screen, (80,80,80), (bar_x, bar_y, bar_width, bar_height))
+        pygame.draw.rect(self.screen, (80, 80, 80), (bar_x, bar_y, bar_width, bar_height))
         health_ratio = max(0, self.health) / self.cfg.max_health
         pygame.draw.rect(
-            self.screen, (0,200,0),
-            (bar_x, bar_y, int(bar_width*health_ratio), bar_height)
+            self.screen, (0, 200, 0),
+            (bar_x, bar_y, int(bar_width * health_ratio), bar_height)
         )
 
         # Text
         text = self.font.render(
-            f"Food: {self.ate_food}/{self.total_food}  Danger: {self.ate_danger}/{self.total_danger}  Diff:{self.difficulty}",
-            True, (255,255,255)
+            f"Food: {self.ate_food}/{self.total_food}  "
+            f"Danger: {self.ate_danger}/{self.total_danger}  "
+            f"Diff: {self.difficulty}",
+            True, (255, 255, 255)
         )
         self.screen.blit(text, (10, bar_y))
 
